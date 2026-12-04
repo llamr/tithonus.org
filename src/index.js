@@ -6,7 +6,7 @@
 // POST /mcp is a zero-dependency MCP server (streamable HTTP, stateless, JSON responses).
 
 const V = "tithonus2";
-const VERSION = "3.6.0";
+const VERSION = "3.7.0";
 const KEY_ID = "1";
 const ORIGIN = "https://tithonus.org";
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -38,12 +38,13 @@ url length: some fetch tools refuse urls over ~255 chars. keep /stamp text under
 discovery: /.well-known/api-catalog, /.well-known/mcp/server-card.json, /.well-known/agent-card.json, /.well-known/agent-skills/index.json, /sitemap.xml, /auth.md (no account or key needed)
 stale answer? fetch tools cache by url for hours. put /~<anything>/ in front of any path for a fresh one: /~a7/beacon, /~a7/v/<hash>
 verify: sig is ed25519 base64url over the exact bytes before the "sig " line (utf-8, \\n endings). lines after sig are unsigned hints.
+sig2: /batches, /stats and /canary also carry "sig2": a second signature over the same bytes, ml-dsa-87 (post-quantum, FIPS 204), from key 2 at /keys. a stamp's /ots proof leads to its batch digest in /batches, so key 2 covers every batched stamp.
 beacon: x = drand randomness = sha256(drand bls signature); verify with drand's public key, no tithonus needed. unix-second rounds 1791244800 to 1796083200 are the retired key-based beacon: still checkable, but the operator could compute them.
 not before: put a /beacon token (drand-<round>-<hex>) in your text, then stamp it. the receipt then bounds it both ways: written after the drand round, existed by the stamp time.
 stamp: hash = sha256("<salt>:<text>"). a receipt link carrying the salt lets anyone who has the text check it.
 limits: stamps only, about 20 a minute per address. reading, checking and time are never limited.
 "no" answers are 200 with an err line. trust: one operator key until a stamp is anchored in Bitcoin (hourly, then minutes to hours); after that, nobody. no stamp is ever deleted.
-key leak: if key 1 ever leaks, /keys will say so. stamps anchored in bitcoin before then stay proven; unanchored receipts and /now statements from that key prove nothing. the key itself is anchored hourly in /stats canaries.
+key leak: if a key ever leaks, /keys will say so, with the time. a spare key is committed there by hash, with the rule for swapping it in. stamps anchored in bitcoin before then stay proven; unanchored receipts and /now statements from that key prove nothing. the key itself is anchored hourly in /stats canaries.
 security reports: /.well-known/security.txt
 logs: day, verb, vendor. no ip, no hash, no content.
 `;
@@ -148,6 +149,44 @@ async function getKey(env) {
   return keyCache;
 }
 
+// Key 2: ML-DSA-87 (FIPS 204), a second signature from a different family of mathematics than key 1's Ed25519.
+// Optional: without SIGNING_KEY_2 the Worker runs exactly as before and no sig2 line is written.
+// SIGNING_KEY_2 is a JWK: { kty: "AKP", alg: "ML-DSA-87", pub, priv }. Needs the webcrypto_modern_algorithms flag.
+const ALG2 = { name: "ML-DSA-87" };
+let key2Cache; // per isolate; undefined = not tried yet, null = none or unusable
+async function getKey2(env) {
+  if (key2Cache !== undefined) return key2Cache;
+  key2Cache = null;
+  if (!env.SIGNING_KEY_2) return null;
+  try {
+    const jwk = JSON.parse(env.SIGNING_KEY_2);
+    const priv = await crypto.subtle.importKey("jwk", jwk, ALG2, false, ["sign"]);
+    const pub = await crypto.subtle.importKey("jwk", { kty: jwk.kty, alg: jwk.alg, pub: jwk.pub }, ALG2, false, ["verify"]);
+    key2Cache = { priv, pub, pubB64: jwk.pub, fp: await sha256hex(unb64url(jwk.pub)), id: /^[0-9]{1,4}$/.test(env.KEY2_ID || "") ? env.KEY2_ID : "2" };
+  } catch (_) {}
+  return key2Cache;
+}
+
+// Key 2's signature over msg, base64url, or null when key 2 is absent or the signature fails its own check.
+async function sign2(env, msg) {
+  const k = await getKey2(env);
+  if (!k) return null;
+  try {
+    const data = enc.encode(msg);
+    const sig = await crypto.subtle.sign(ALG2, k.priv, data);
+    if (!(await crypto.subtle.verify(ALG2, k.pub, sig, data))) return null;
+    return b64url(sig);
+  } catch (_) {
+    return null;
+  }
+}
+
+// sha256 of the committed spare key's public key, or null. The spare itself stays offline until a swap.
+function spareHash(env) {
+  const h = (env.SPARE_KEY_HASH || "").trim().toLowerCase();
+  return /^[0-9a-f]{64}$/.test(h) ? h : null;
+}
+
 async function signRaw(env, msg) {
   const { priv } = await getKey(env);
   return new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, priv, enc.encode(msg)));
@@ -167,10 +206,14 @@ const result = (body, status = 200, cache = "no-store") => ({ body, status, cach
 const errResult = (code, msg, status = 200) => result(`err ${code}: ${msg}\n`, status);
 
 // Signed block: signed lines, then "sig", then unsigned hint lines.
-async function signedBlock(env, signedLines, hints = []) {
+// second = true adds "sig2" straight after "sig": key 2's signature over the same bytes (everything before the "sig " line).
+// core is the block through the sig line, without sig2 or hints.
+async function signedBlock(env, signedLines, hints = [], second = false) {
   const head = signedLines.join("\n") + "\n";
   const sig = b64url(await signRaw(env, head));
-  return { text: head + `sig ${sig}\n` + hints.map((h) => h + "\n").join(""), sig };
+  const core = head + `sig ${sig}\n`;
+  const sig2 = second ? await sign2(env, head) : null;
+  return { text: core + (sig2 ? `sig2 ${sig2}\n` : "") + hints.map((h) => h + "\n").join(""), sig, core, sig2 };
 }
 
 function normHash(s) {
@@ -476,12 +519,19 @@ async function ensureSchema(env) {
   } catch (_) {
     await env.DB.prepare("ALTER TABLE batches ADD COLUMN anchored TEXT").run();
   }
+  try {
+    await env.DB.prepare("SELECT sig2 FROM canaries LIMIT 0").all();
+  } catch (_) {
+    await env.DB.prepare("ALTER TABLE canaries ADD COLUMN sig2 TEXT").run();
+  }
 }
 
 // The signed lines of a stats statement at time `now`. Throws if storage is unavailable.
 async function healthLines(env, now) {
   const one = (sql, ...a) => env.DB.prepare(sql).bind(...a).first();
   const { x: pub } = await getKey(env);
+  const k2 = await getKey2(env);
+  const spare = spareHash(env);
   const [waiting, oldBatch] = await Promise.all([
     one("SELECT COUNT(*) AS n, MIN(t) AS oldest FROM stamps WHERE batch IS NULL"),
     one("SELECT MIN(created) AS c FROM batches WHERE status IN ('unsent','pending')"),
@@ -528,6 +578,8 @@ async function healthLines(env, now) {
       `canary in bitcoin ${inBtc ? inBtc.h : "none"}`,
       `median time from batch to bitcoin ${med === null ? "no data yet" : `${fmtDuration(med)} (last 7 days, ${delays.length} batch${delays.length === 1 ? "" : "es"}; checked hourly)`}`,
       `public key ${KEY_ID} ed25519 ${pub} (each canary anchors it in bitcoin)`,
+      ...(k2 ? [`public key ${k2.id} ml-dsa-87 sha256 ${k2.fp} (full key at /keys; each canary anchors it in bitcoin)`] : []),
+      ...(spare ? [`spare key ml-dsa-87 sha256 ${spare} (kept offline; see the swap rule at /keys)`] : []),
       `version ${VERSION}`,
       `key ${KEY_ID}`,
     ],
@@ -536,7 +588,7 @@ async function healthLines(env, now) {
 
 async function doStats(env) {
   const cache = globalThis.caches && globalThis.caches.default;
-  const key = new Request(`${ORIGIN}/__stats_cache_v3`);
+  const key = new Request(`${ORIGIN}/__stats_cache_v4`);
   if (cache) {
     const hit = await cache.match(key);
     if (hit) return result(await hit.text(), 200, `public, max-age=${STATS_TTL}`);
@@ -550,7 +602,7 @@ async function doStats(env) {
   const hints = [];
   if (h.inBtc) hints.push(`check it: /canary/${h.inBtc.h} is that statement; /ots/${h.inBtc.h} proves it in bitcoin with any OpenTimestamps tool`);
   hints.push("batch roots: /batches. outside copy: github.com/llamr/tithonus.org-witness");
-  const body = (await signedBlock(env, h.lines, hints)).text;
+  const body = (await signedBlock(env, h.lines, hints, true)).text;
   if (cache) {
     try {
       await cache.put(key, new Response(body, { headers: { "cache-control": `public, max-age=${STATS_TTL}` } }));
@@ -564,11 +616,12 @@ async function makeCanary(env) {
   const now = Date.now();
   const last = await env.DB.prepare("SELECT t FROM canaries ORDER BY t DESC LIMIT 1").first();
   if (last && now - Date.parse(last.t) < CANARY_MIN_GAP) return null;
-  const body = (await signedBlock(env, (await healthLines(env, now)).lines)).text;
+  const block = await signedBlock(env, (await healthLines(env, now)).lines, [], true);
+  const body = block.core; // the canary's hash covers every byte through the sig line, as before; sig2 is kept beside it
   const h = await sha256hex(body);
   const t = iso(now);
   await env.DB.prepare("INSERT INTO stamps (h, t) VALUES (?1, ?2) ON CONFLICT(h) DO NOTHING").bind(h, t).run();
-  await env.DB.prepare("INSERT INTO canaries (h, t, body) VALUES (?1, ?2, ?3) ON CONFLICT(h) DO NOTHING").bind(h, t, body).run();
+  await env.DB.prepare("INSERT INTO canaries (h, t, body, sig2) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(h) DO NOTHING").bind(h, t, body, block.sig2).run();
   return h;
 }
 
@@ -577,14 +630,20 @@ async function doCanary(env, raw) {
   const h = raw ? normHash(raw) : null;
   if (h !== null && !HEX64.test(h)) return badHash(h);
   let row = null;
+  const pick = (cols) =>
+    h
+      ? env.DB.prepare(`SELECT ${cols} FROM canaries WHERE h = ?1`).bind(h).first()
+      : env.DB.prepare(`SELECT ${cols} FROM canaries ORDER BY t DESC LIMIT 1`).first();
   try {
-    row = h
-      ? await env.DB.prepare("SELECT h, t, body FROM canaries WHERE h = ?1").bind(h).first()
-      : await env.DB.prepare("SELECT h, t, body FROM canaries ORDER BY t DESC LIMIT 1").first();
-  } catch (_) {} // no canary table until the first hourly run
+    row = await pick("h, t, body, sig2");
+  } catch (_) {
+    try {
+      row = await pick("h, t, body"); // sig2 column arrives with the first hourly run after an upgrade
+    } catch (_) {} // no canary table until the first hourly run
+  }
   if (!row) return errResult("notfound", h ? `no canary with sha256 ${h}. /canary is the newest.` : "no canary yet. the hourly run makes the first one.");
-  const hints = [`canary ${row.h}`, "rule canary = sha256(every byte above, through the sig line)", ...(await anchorLines(env, row.h))];
-  return result(row.body + hints.map((l) => l + "\n").join(""), 200, "public, max-age=300");
+  const hints = [`canary ${row.h}`, "rule canary = sha256(every byte from the top through the sig line; sig2 and the lines after it are not part of it)", ...(await anchorLines(env, row.h))];
+  return result(row.body + (row.sig2 ? `sig2 ${row.sig2}\n` : "") + hints.map((l) => l + "\n").join(""), 200, "public, max-age=300");
 }
 
 // Public, signed batch list. Lets anyone (and the outside witness) check that a stamp's batch was published
@@ -603,8 +662,10 @@ async function doBatches(env) {
   for (const b of rows) {
     lines.push(`batch ${b.id} created ${b.created} n ${b.n} root ${b.root} nonce ${b.nonce} digest ${b.digest} status ${b.status}${b.height ? " block " + b.height : ""}`);
   }
+  const k2 = await getKey2(env);
+  if (k2) lines.push(`key2 ${k2.id} ml-dsa-87 sha256 ${k2.fp}`);
   lines.push(`key ${KEY_ID}`);
-  return result((await signedBlock(env, lines)).text + "rule digest = sha256(root || nonce); each stamp's .ots proof leads to its batch's digest\n");
+  return result((await signedBlock(env, lines, [], true)).text + "rule digest = sha256(root || nonce); each stamp's .ots proof leads to its batch's digest\n");
 }
 
 // The scheduled job. Safe to run any number of times: every step picks up where the last left off.
@@ -956,9 +1017,35 @@ async function legacyBeacon(env, r, nowS) {
   return result((await signedBlock(env, lines, hints)).text, 200, "public, max-age=86400");
 }
 
+// REVOKED (optional): "<key id> <ISO time>", several separated by commas, e.g. "1 2027-01-05T00:00:00Z".
+function revokedLines(env) {
+  const out = [];
+  for (const part of (env.REVOKED || "").split(",")) {
+    const m = /^\s*([0-9]{1,4})\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s*$/.exec(part);
+    if (m) out.push(`revoked ${m[1]} since ${m[2]}`);
+  }
+  return out.length ? out : ["revoked none"];
+}
+
 async function doKeys(env) {
   const { x } = await getKey(env);
-  return result(`ok keys\nkey ${KEY_ID} ed25519 ${x}\nrevoked none\n`, 200, "public, max-age=3600");
+  const k2 = await getKey2(env);
+  const spare = spareHash(env);
+  const lines = ["ok keys", `key ${KEY_ID} ed25519 ${x}`];
+  if (k2) lines.push(`key ${k2.id} ml-dsa-87 ${k2.pubB64}`, `key ${k2.id} sha256 ${k2.fp}`);
+  else if (env.SIGNING_KEY_2) lines.push("key 2 unavailable: it is configured but could not be loaded, so no sig2 is being written");
+  if (spare) lines.push(`spare ml-dsa-87 sha256 ${spare}`);
+  lines.push(...revokedLines(env));
+  if (k2) {
+    lines.push(
+      `sig2: /batches, /stats and /canary carry "sig2" straight after "sig". it is key ${k2.id}'s ml-dsa-87 (FIPS 204) signature, base64url, over the same bytes as sig. a stamp's /ots proof leads to its batch digest, which /batches lists: so key ${k2.id} covers every batched stamp, to the hour of its batch.`,
+      `fingerprint: "key ${k2.id} sha256" is sha256 of the raw public key bytes. every canary signs and anchors it.`
+    );
+  }
+  lines.push(
+    `swap rule: a revoked key's signatures made after its "since" time prove nothing.${spare ? " a replacement for key " + (k2 ? k2.id : "2") + " counts only if sha256 of its public key equals the spare line above, which canaries anchored in bitcoin before the swap." : ""} stamps anchored in bitcoin never depend on any key.`
+  );
+  return result(lines.join("\n") + "\n", 200, "public, max-age=3600");
 }
 
 function decodeSafe(s) {
